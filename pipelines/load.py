@@ -24,13 +24,6 @@ def build_daily_summary() -> pd.DataFrame:
     print("  Building daily market summary...")
     engine = get_engine()
 
-    # Lấy tỉ giá USD/VND mới nhất
-    df_rates = pd.read_sql(
-        "SELECT rate FROM staging.exchange_rates WHERE target = 'VND' ORDER BY date DESC LIMIT 1",
-        con=engine
-    )
-    usd_vnd = df_rates["rate"].iloc[0]
-
     # --- STOCK DATA ---
     df_stock = pd.read_sql("""
         SELECT
@@ -45,29 +38,36 @@ def build_daily_summary() -> pd.DataFrame:
     df_stock["close_price_vnd"] = df_stock["close_price"] * 1000
     df_stock["date"] = pd.to_datetime(df_stock["date"])  # ← thêm dòng này
 
-    # --- CRYPTO DATA ---
+    # Lấy mẫu cuối cùng đã thu thập trong ngày UTC.
     df_crypto = pd.read_sql("""
+        WITH daily_samples AS (
+            SELECT date, symbol, price_usd, price_vnd,
+                   ROW_NUMBER() OVER (
+                       PARTITION BY symbol, date ORDER BY hour DESC NULLS LAST
+                   ) AS sample_rank
+            FROM staging.crypto_prices
+        )
         SELECT
             date,
             symbol,
             'crypto'        AS asset_type,
-            AVG(price_usd)  AS close_price,
+            price_usd       AS close_price,
+            price_vnd       AS close_price_vnd,
             NULL            AS volume
-        FROM staging.crypto_prices
-        GROUP BY date, symbol
+        FROM daily_samples
+        WHERE sample_rank = 1
     """, con=engine)
-
-    df_crypto["close_price_vnd"] = df_crypto["close_price"] * usd_vnd
     df_crypto["date"] = pd.to_datetime(df_crypto["date"]) 
 
     # --- GỘP LẠI ---
     df = pd.concat([df_stock, df_crypto], ignore_index=True)
+    df["close_price"] = pd.to_numeric(df["close_price"])
     df = df.sort_values(["symbol", "date"]).reset_index(drop=True)
 
     # --- TÍNH % THAY ĐỔI GIÁ SO VỚI NGÀY TRƯỚC ---
     df["price_change_pct"] = (
         df.groupby("symbol")["close_price"]
-        .pct_change() * 100
+        .pct_change(fill_method=None) * 100
     ).round(2)
 
     df["created_at"] = datetime.now()
@@ -85,7 +85,7 @@ def load_to_analytics(df: pd.DataFrame, conflict_cols=["date", "symbol"]):
     metadata = MetaData(schema="analytics")
     tbl = Table("daily_market_summary", metadata, autoload_with=engine)
  
-    records = df.to_dict(orient="records")
+    records = df.astype(object).where(df.notna(), None).to_dict(orient="records")
  
     # created_at bị loại khỏi update_cols -> row cũ giữ nguyên created_at
     # gốc, chỉ các cột số liệu (close_price, volume, price_change_pct...)

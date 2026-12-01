@@ -6,7 +6,13 @@ from unittest.mock import Mock
 import pandas as pd
 import pytest
 
-from pipelines.extract import extract_stock, run_extract, run_stock_extract
+from pipelines.extract import (
+    extract_stock,
+    extract_stock_csv,
+    extract_stock_easystock,
+    run_extract,
+    run_stock_extract,
+)
 
 
 def test_stock_extraction_keeps_vietnam_trading_date_and_sql_columns(monkeypatch):
@@ -78,3 +84,57 @@ def test_csv_stock_source_upserts_all_tickers_without_api_key(tmp_path, monkeypa
     with pytest.raises(FileNotFoundError, match="FPT.csv"):
         run_stock_extract()
     upsert.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "csv_body,error_pattern",
+    [
+        ("Ticker,Date,Open,High,Low,Close\nFPT,2026-11-19,95,97,94,96\n", "missing columns"),
+        ("Ticker,Date,Open,High,Low,Close,Volume\nVCB,2026-11-19,95,97,94,96,100\n", "only ticker FPT"),
+        (
+            "Ticker,Date,Open,High,Low,Close,Volume\n"
+            "FPT,2026-11-19,95,97,94,96,100\n"
+            "FPT,2026-11-19,95,97,94,97,200\n",
+            "duplicate trading dates",
+        ),
+        ("Ticker,Date,Open,High,Low,Close,Volume\nFPT,2026-11-19,95,97,94,0,100\n", "greater than zero"),
+        ("Ticker,Date,Open,High,Low,Close,Volume\nFPT,2026-11-19,95,97,94,96,-5\n", "non-negative integer"),
+    ],
+)
+def test_extract_stock_csv_rejects_invalid_data(tmp_path, csv_body, error_pattern):
+    (tmp_path / "FPT.csv").write_text(csv_body, encoding="utf-8-sig")
+    with pytest.raises(ValueError, match=error_pattern):
+        extract_stock_csv(tmp_path, "FPT")
+
+
+def test_easystock_json_source_upserts_incrementally_without_api_key(monkeypatch):
+    monkeypatch.setenv("STOCK_SOURCE", "easystock")
+    monkeypatch.delenv("VNSTOCK_SOURCE", raising=False)
+    monkeypatch.setattr(
+        "pipelines.extract.get_last_extracted_date",
+        lambda table, symbol, col: date(2026, 11, 20),
+    )
+    monkeypatch.setattr(
+        "pipelines.extract.fetch_json",
+        lambda source, url, **kwargs: [
+            {"time": "2026-11-19", "open": 90, "high": 92, "low": 89, "close": 91, "volume": 100},
+            {"time": "2026-11-20", "open": 91, "high": 94, "low": 90, "close": 93, "volume": 200},
+            {"time": "2026-12-01", "open": 95, "high": 97, "low": 94, "close": 96, "volume": None},
+        ],
+    )
+    upsert = Mock()
+    monkeypatch.setattr("pipelines.extract.upsert_to_raw", upsert)
+
+    run_stock_extract()
+
+    assert [call.args[0]["symbol"].iloc[0] for call in upsert.call_args_list] == ["VNM", "VCB", "FPT"]
+    first_batch = upsert.call_args_list[0].args[0]
+    assert list(first_batch["time"]) == [date(2026, 11, 20), date(2026, 12, 1)]
+    assert list(first_batch["volume"]) == [200, 0]
+    assert upsert.call_args_list[0].kwargs["conflict_cols"] == ["symbol", "time"]
+
+
+def test_extract_stock_easystock_rejects_empty_payload(monkeypatch):
+    monkeypatch.setattr("pipelines.extract.fetch_json", lambda *args, **kwargs: [])
+    with pytest.raises(RuntimeError, match="no price observations"):
+        extract_stock_easystock("FPT", date(2026, 11, 20))

@@ -85,7 +85,7 @@ Pipeline chạy extract thành công nhưng bị lỗi khi transform: psycopg2.e
 - File `sql/create_table.sql` đã định nghĩa UNIQUE constraint nhưng chưa được áp dụng vào database.
 - PostgreSQL bỏ qua file init.sql vì volume đã có dữ liệu từ lần chạy trước: PostgreSQL Database directory appears to contain a database; Skipping initialization
 
-### ⚠️ Quan trọng: Phân biệt môi trường
+### Quan trọng: Phân biệt môi trường
 
 **Trong Development (khi đang xây dựng):**
 - Có thể xóa sạch và khởi tạo lại vì dữ liệu chưa quan trọng.
@@ -99,9 +99,9 @@ Pipeline chạy extract thành công nhưng bị lỗi khi transform: psycopg2.e
 
 | Cách thử | Kết quả | Áp dụng cho |
 |---|---|---|
-| Sửa file `create_table.sql` rồi chạy lại `docker-compose up` | ❌ Không được (Postgres bỏ qua init.sql) | Dev |
-| `docker-compose down -v` rồi chạy lại | ❌ Vẫn lỗi (volume chưa xóa hết) | Dev |
-| `docker volume rm vietnamstock_postgres_data` | ✅ Xóa sạch volume cũ | Dev |
+| Sửa file `create_table.sql` rồi chạy lại `docker-compose up` |  Không được (Postgres bỏ qua init.sql) | Dev |
+| `docker-compose down -v` rồi chạy lại |  Vẫn lỗi (volume chưa xóa hết) | Dev |
+| `docker volume rm vietnamstock_postgres_data` |  Xóa sạch volume cũ | Dev |
 
 ### Cách fix CUỐI CÙNG (đã áp dụng)
 
@@ -128,13 +128,13 @@ File init.sql chỉ chạy 1 lần khi container được tạo lần đầu.
 Sau này khi dùng Airflow, sẽ có migration pipeline riêng để quản lý schema thay đổi một cách an toàn.
 
 ## Kết quả
-✅ Pipeline chạy thành công với tất cả 4 phases: Extract → Transform → Load → Validate
-✅ Data được lưu đầy đủ trong cả 3 layers: raw (789), staging (789), analytics (851)
+ Pipeline chạy thành công với tất cả 4 phases: Extract → Transform → Load → Validate
+ Data được lưu đầy đủ trong cả 3 layers: raw (789), staging (789), analytics (851)
 
 
 ---
 
-## 🎯 LÝ DO THAY ĐỔI
+##  LÝ DO THAY ĐỔI
 
 | Trước đây | Sau khi sửa |
 |---|---|
@@ -145,7 +145,7 @@ Sau này khi dùng Airflow, sẽ có migration pipeline riêng để quản lý 
 
 ---
 
-## 💡 TƯ DUY ĐÚNG CỦA DATA ENGINEER
+## TƯ DUY ĐÚNG CỦA DATA ENGINEER
 
 1. **Development:** Thoải mái thử nghiệm, xóa sạch, làm lại → dùng `down -v`
 2. **Production:** Không được mất dữ liệu → dùng `ALTER TABLE`, `migration scripts`, `blue-green deployment`
@@ -201,7 +201,6 @@ Sau này khi dùng Airflow, sẽ có migration pipeline riêng để quản lý 
 4. ✅ Data validation với 4 automated checks
 5. ✅ Containerization với Docker
 6. ✅ Documentation đầy đủ (README, Journal)
-7. ✅ Sẵn sàng để showcase trong CV
 
 ### Những gì sẽ làm tiếp
 - ⬜ Airflow để schedule pipeline chạy tự động

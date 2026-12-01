@@ -76,6 +76,16 @@ def check_valid_values(conn):
         raise ValueError(f"Stock có {invalid_stock} dòng có giá <= 0!")
     print("     Stock prices > 0 ")
 
+    # Quan hệ OHLC hợp lệ: low <= open/close <= high và low <= high
+    invalid_ohlc = conn.execute(text("""
+        SELECT COUNT(*) FROM staging.stock_prices
+        WHERE high < low OR high < open OR high < close
+           OR low > open OR low > close
+    """)).scalar_one()
+    if invalid_ohlc != 0:
+        raise ValueError(f"Stock có {invalid_ohlc} dòng vi phạm quan hệ OHLC!")
+    print("     Stock OHLC range hợp lệ ")
+
     # Giá crypto phải > 0
     invalid_crypto = conn.execute(text("""
         SELECT COUNT(*) FROM staging.crypto_prices

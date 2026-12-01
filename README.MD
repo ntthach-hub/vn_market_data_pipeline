@@ -34,6 +34,8 @@ ORDER BY asset_type, symbol;
 
 Lưu nguồn CSV, khoảng ngày và log của lượt chạy. Khi có snapshot mới, thay CSV rồi chạy lại. UPSERT cập nhật giá của các ngày trùng khóa, nên giữ cùng nguồn và quy ước giá giữa các lần nạp.
 
+Giá crypto theo ngày là giá của mẫu cuối cùng đã thu thập trong ngày UTC. Giá VND chỉ có khi tìm thấy tỷ giá USD/VND cùng ngày. Các ngày thiếu tỷ giá vẫn có giá USD và để `close_price_vnd` là `NULL`.
+
 ## Kiểm tra và trạng thái
 
 Ngày 20/11/2026, luồng CSV kết hợp API chạy thành công hai lần trong dự án Compose kiểm thử riêng `vietnam-stock-verify`. Kết quả dưới đây thuộc database của lượt kiểm thử.
@@ -47,6 +49,8 @@ Ngày 20/11/2026, luồng CSV kết hợp API chạy thành công hai lần tron
 | Dòng tổng hợp trong analytics | 809 | 809 |
 
 Giá cổ phiếu có 249 dòng mỗi mã, từ 20/11/2025 đến 20/11/2026. Analytics có 62 dòng crypto theo ngày cho BTC và ETH. Sau lượt hai, truy vấn PostgreSQL trả về 0 khóa `(date, symbol)` trùng trong analytics. API trả thêm một timestamp crypto ở lượt hai, còn số dòng theo giờ và theo ngày giữ nguyên.
+
+Sau khi cập nhật cách tính giá crypto, một lượt chạy kiểm thử tiếp theo vẫn cho 809 dòng analytics. Đối chiếu với raw cho thấy cả 62 dòng crypto khớp mẫu cuối ngày UTC. Hai dòng có tỷ giá đúng ngày được quy đổi sang VND và 60 dòng còn lại giữ `NULL` ở cột giá VND.
 
 - Bộ test hồi quy kiểm tra một số hành vi của Extract và Validate bằng mock/SQLite, không gọi API thật. Chạy `python -m pytest tests -q` sau khi cài `requirements-dev.txt`.
 - Kết quả bản gốc nằm trong [nhật ký phát triển](docs/development%20log.md).

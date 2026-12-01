@@ -48,23 +48,25 @@ def transform_crypto() -> pd.DataFrame:
  
     df_crypto = pd.read_sql("SELECT * FROM raw.crypto_prices", con=engine)
     df_rates = pd.read_sql(
-        "SELECT rate FROM raw.exchange_rates WHERE target = 'VND' ORDER BY id DESC LIMIT 1",
+        "SELECT date, rate FROM raw.exchange_rates WHERE base = 'USD' AND target = 'VND'",
         con=engine
     )
-    usd_vnd_rate = df_rates["rate"].iloc[0]
-    print(f" Ti gia USD/VND: {usd_vnd_rate}")
- 
-    df_crypto["datetime"] = pd.to_datetime(df_crypto["timestamp_ms"], unit="ms")
-    df_crypto["date"] = df_crypto["datetime"].dt.date
-    df_crypto["hour"] = df_crypto["datetime"].dt.hour
- 
-    df_crypto["price_vnd"] = df_crypto["price_usd"] * usd_vnd_rate
-    df_crypto = df_crypto.drop(columns=["id", "timestamp_ms", "datetime", "ingested_at"])
- 
-    df_crypto = df_crypto.drop_duplicates(subset=["symbol", "date", "hour"], keep="first")
- 
-    null_count = df_crypto[["symbol", "date", "price_usd"]].isnull().sum().sum()
-    assert null_count == 0, f" Crypto có {null_count} NULL!"
+    timestamps = pd.to_datetime(df_crypto["timestamp_ms"], unit="ms", utc=True)
+    df_crypto["date"] = timestamps.dt.date
+    df_crypto["hour"] = timestamps.dt.hour
+    required = ["symbol", "date", "hour", "price_usd"]
+    if df_crypto[required].isna().any().any():
+        raise ValueError("Crypto has missing symbol, timestamp or USD price.")
+
+    df_crypto = df_crypto.sort_values("timestamp_ms").drop_duplicates(
+        subset=["symbol", "date", "hour"], keep="last"
+    )
+    df_rates["date"] = pd.to_datetime(df_rates["date"]).dt.date
+    df_crypto = df_crypto.merge(df_rates.dropna(subset=["date"]), on="date", how="left", validate="many_to_one")
+    df_crypto["price_vnd"] = df_crypto["price_usd"] * pd.to_numeric(df_crypto["rate"])
+    missing_fx = df_crypto["rate"].isna().sum()
+    print(f"  Crypto rows without a same-day USD/VND rate: {missing_fx}")
+    df_crypto = df_crypto.drop(columns=["id", "timestamp_ms", "ingested_at", "rate"])
  
     df_crypto["processed_at"] = datetime.now()
  
@@ -102,7 +104,7 @@ def upsert_to_staging(df: pd.DataFrame, table: str, conflict_cols: list):
     metadata = MetaData(schema="staging")
     tbl = Table(table, metadata, autoload_with=engine)
  
-    records = df.to_dict(orient="records")
+    records = df.astype(object).where(df.notna(), None).to_dict(orient="records")
  
     # processed_at bị loại khỏi update_cols -> row cũ giữ nguyên
     # processed_at gốc, chỉ cột data được cập nhật.
