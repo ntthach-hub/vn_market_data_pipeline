@@ -30,7 +30,10 @@ pytestmark = [
 
 
 def _exec_raw_sql(engine, sql_text: str) -> None:
-    with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+    with engine.connect().execution_options(
+        isolation_level="AUTOCOMMIT",
+        no_parameters=True,
+    ) as conn:
         conn.exec_driver_sql(sql_text)
 
 
