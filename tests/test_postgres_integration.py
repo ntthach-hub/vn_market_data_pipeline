@@ -30,13 +30,8 @@ pytestmark = [
 
 
 def _exec_raw_sql(engine, sql_text: str) -> None:
-    raw_conn = engine.raw_connection()
-    try:
-        raw_conn.autocommit = True
-        with raw_conn.cursor() as cur:
-            cur.execute(sql_text)
-    finally:
-        raw_conn.close()
+    with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+        conn.exec_driver_sql(sql_text)
 
 
 def _reset_schemas(engine) -> None:
@@ -243,28 +238,30 @@ def test_end_to_end_pipeline_is_idempotent_on_postgres(tmp_path, monkeypatch):
         assert float(fpt_d2[2]) == pytest.approx(20.0)
         assert fpt_d2[3] == first_created
 
-        # Verify batch chunking works cleanly with batch_size=2.
-        chunk_df = pd.DataFrame(
-            [
-                {
-                    "symbol": "FPT",
-                    "time": date(2026, 12, d),
-                    "open": 100.0,
-                    "high": 102.0,
-                    "low": 99.0,
-                    "close": 101.0,
-                    "volume": 500,
-                }
-                for d in range(3, 8)
-            ]
-        )
-        upserted = db.upsert_dataframe(
-            engine,
-            chunk_df,
-            "raw",
-            "stock_prices",
-            ["symbol", "time"],
-            preserve_cols=("id", "ingested_at"),
-            batch_size=2,
-        )
-        assert upserted == 5
+    # Verify batch chunking works cleanly with batch_size=2.
+    chunk_df = pd.DataFrame(
+        [
+            {
+                "symbol": "FPT",
+                "time": date(2026, 12, d),
+                "open": 100.0,
+                "high": 102.0,
+                "low": 99.0,
+                "close": 101.0,
+                "volume": 500,
+            }
+            for d in range(3, 8)
+        ]
+    )
+    upserted = db.upsert_dataframe(
+        engine,
+        chunk_df,
+        "raw",
+        "stock_prices",
+        ["symbol", "time"],
+        preserve_cols=("id", "ingested_at"),
+        batch_size=2,
+    )
+    assert upserted == 5
+    with engine.connect() as conn:
+        assert conn.execute(text("SELECT COUNT(*) FROM raw.stock_prices")).scalar_one() == 11
