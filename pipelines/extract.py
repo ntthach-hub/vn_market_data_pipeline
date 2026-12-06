@@ -1,31 +1,49 @@
+"""Extract phase: fetch VN stocks, crypto prices, and FX rates into raw schema."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from datetime import date, datetime, timedelta
+import logging
 import os
-import requests
-import pandas as pd
-from datetime import datetime, timedelta
 from pathlib import Path
 from time import sleep
-from dotenv import load_dotenv
-from sqlalchemy import create_engine, text, Table, MetaData
-from sqlalchemy.dialects.postgresql import insert as pg_insert
-from urllib.parse import quote_plus
-from zoneinfo import ZoneInfo
 
-load_dotenv()
+import numpy as np
+import pandas as pd
+import requests
+from sqlalchemy import text
 
-STOCK_SOURCE_KEYS = {
-    "ssi": ("SSI_API_KEY", "SSI_API_SECRET"),
-    "dnse": ("DNSE_API_KEY", "DNSE_API_SECRET"),
-    "fhsc": ("FHSC_API_KEY",),
-    "tcbs": ("TCBS_API_KEY",),
-}
-STOCK_SYMBOLS = ("VNM", "VCB", "FPT")
-RETRYABLE_HTTP_STATUS = {500, 502, 503, 504}
+from pipelines.config import (
+    COINGECKO_BASE_URL,
+    CRYPTO_ASSETS,
+    DEFAULT_CRYPTO_DAYS,
+    DEFAULT_STOCK_LOOKBACK_DAYS,
+    EASYSTOCK_DATA_URL,
+    EXCHANGERATE_BASE_URL,
+    FX_BASE,
+    FX_TARGETS,
+    HTTP_MAX_ATTEMPTS,
+    HTTP_TIMEOUT,
+    RAW_TABLE_DATE_COLS,
+    RETRYABLE_HTTP_STATUS,
+    STOCK_SOURCE_KEYS,
+    STOCK_SYMBOLS,
+    VN_TIMEZONE,
+    setup_logging,
+    utc_now_naive,
+)
+from pipelines.db import dispose_engine, get_engine, upsert_dataframe
 
+logger = logging.getLogger(__name__)
 
-EASYSTOCK_DATA_URL = "https://easystock.vn/stock-data"
+_MAX_BIGINT_FLOAT = float(2**63)
+_STOCK_API_COLUMNS = ["time", "open", "high", "low", "close", "volume"]
+_STOCK_OUTPUT_COLUMNS = ["symbol", "time", "open", "high", "low", "close", "volume", "ingested_at"]
 
 
 def get_stock_source() -> str:
+    """Validate and return the configured Vnstock Open API source name."""
     source = os.getenv("VNSTOCK_SOURCE", "").strip().lower()
     if source not in STOCK_SOURCE_KEYS:
         raise ValueError(
@@ -37,101 +55,122 @@ def get_stock_source() -> str:
         raise ValueError(f"Missing credentials for {source}: set {', '.join(missing)} in .env.")
     return source
 
-# KẾT NỐI DATABASE
-def get_engine():
-    user = os.getenv('DB_USER')
-    password = quote_plus(os.getenv('DB_PASSWORD'))
-    host = os.getenv('DB_HOST')
-    port = os.getenv('DB_PORT')
-    dbname = os.getenv('DB_NAME')
-    url = f"postgresql+psycopg2://{user}:{password}@{host}:{port}/{dbname}"
-    return create_engine(url)
 
-# UPSERT VÀO RAW LAYER
-def upsert_to_raw(df: pd.DataFrame, table: str, conflict_cols: list):
-    if df.empty:
-        print(f"  Không có dòng mới cho raw.{table}, bỏ qua.")
-        return
-
-    # Chuyển đổi cột datetime thành string để SQLAlchemy xử lý đúng
-    for col in df.select_dtypes(include=['datetime64']).columns:
-        df[col] = df[col].astype(str)
-
-    engine = get_engine()
-    metadata = MetaData(schema="raw")
-    tbl = Table(table, metadata, autoload_with=engine)
-
-    records = df.to_dict(orient="records")
-
-    update_cols = {
-        c.name: c
-        for c in tbl.columns
-        if c.name not in conflict_cols and c.name not in ("id", "ingested_at")
-    }
-
-    stmt = pg_insert(tbl).values(records)
-    stmt = stmt.on_conflict_do_update(
-        index_elements=conflict_cols,
-        set_={col: getattr(stmt.excluded, col) for col in update_cols},
+def upsert_to_raw(df: pd.DataFrame, table: str, conflict_cols: Sequence[str]) -> int:
+    """Upsert extracted records into a table in the raw schema."""
+    return upsert_dataframe(
+        get_engine(),
+        df,
+        "raw",
+        table,
+        conflict_cols,
+        preserve_cols=("id", "ingested_at"),
     )
 
-    with engine.begin() as conn:
-        conn.execute(stmt)
 
-    print(f"  Upserted {len(records)} rows vào raw.{table}")
-
-# Lấy ngày cuối cùng đã extract (QUAN TRỌNG - PHẢI CÓ)
 def get_last_extracted_date(table: str, symbol: str, date_col: str):
+    """Return the latest extracted date/timestamp for a symbol in a whitelisted raw table."""
+    allowed_cols = RAW_TABLE_DATE_COLS.get(table)
+    if allowed_cols is None or date_col not in allowed_cols:
+        raise ValueError(f"Unsupported raw table/column pair: raw.{table}.{date_col}")
+
     engine = get_engine()
     query = text(f"SELECT MAX({date_col}) FROM raw.{table} WHERE symbol = :symbol")
     with engine.connect() as conn:
-        result = conn.execute(query, {"symbol": symbol}).scalar()
-    return result
-# EXTRACT 1: VNSTOCK - Giá cổ phiếu
-def extract_stock(symbol: str, start: str, end: str) -> pd.DataFrame:
-    source = get_stock_source()
-    from vnstock import Market
+        return conn.execute(query, {"symbol": symbol}).scalar()
 
-    print(f"  Extracting stock: {symbol} from {source} ({start} to {end})...")
-    bars = Market(source).equity(symbol).ohlcv(start=start, end=end, interval="1D")
-    columns = ["time", "open", "high", "low", "close", "volume"]
-    if bars.empty:
-        return pd.DataFrame(columns=[*columns, "symbol", "ingested_at"])
-    df = bars.loc[:, columns].copy()
-    trading_time = pd.to_datetime(df["time"])
-    if trading_time.dt.tz is not None:
-        trading_time = trading_time.dt.tz_convert("Asia/Ho_Chi_Minh")
-    df["time"] = trading_time.dt.date
-    df = df.drop_duplicates(subset=["time"], keep="last")
-    df["symbol"] = symbol
-    df["ingested_at"] = datetime.now()
 
-    print(f"  Got {len(df)} rows for {symbol}")
-    return df
+def _parse_iso_dates(series: pd.Series) -> pd.Series:
+    """Parse YYYY-MM-DD strings or date objects strictly into datetime.date values."""
+    if series.empty:
+        return pd.Series(dtype="object")
+    if series.map(lambda v: isinstance(v, date) and not isinstance(v, datetime)).all():
+        return series
+    return pd.to_datetime(series, format="%Y-%m-%d", errors="raise").dt.date
 
 
 def _validate_stock_frame(rows: pd.DataFrame, symbol: str, source_label: str) -> pd.DataFrame:
-    """Validate normalized OHLCV stock rows and enforce database types."""
-    rows["symbol"] = rows["symbol"].astype("string").str.strip().str.upper()
-    if rows.empty or rows["symbol"].isna().any() or (rows["symbol"] != symbol).any():
+    """Validate normalized OHLCV stock rows (including OHLC bounds) and enforce types."""
+    validated = rows.copy()
+    validated["symbol"] = validated["symbol"].astype("string").str.strip().str.upper()
+    if validated.empty or validated["symbol"].isna().any() or (validated["symbol"] != symbol).any():
         raise ValueError(f"{source_label}: expected at least one row and only ticker {symbol}.")
-    rows["time"] = pd.to_datetime(rows["time"], format="%Y-%m-%d", errors="raise").dt.date
-    if rows["time"].isna().any() or rows.duplicated(["symbol", "time"]).any():
+
+    validated["time"] = _parse_iso_dates(validated["time"])
+    if validated["time"].isna().any() or validated.duplicated(["symbol", "time"]).any():
         raise ValueError(f"{source_label}: found missing or duplicate trading dates.")
-    prices = ["open", "high", "low", "close"]
-    for column in [*prices, "volume"]:
-        rows[column] = pd.to_numeric(rows[column], errors="raise")
-    if not ((rows[prices] > 0) & (rows[prices] < float("inf"))).all().all():
+
+    price_cols = ["open", "high", "low", "close"]
+    for column in [*price_cols, "volume"]:
+        validated[column] = pd.to_numeric(validated[column], errors="raise")
+
+    prices_arr = validated[price_cols].to_numpy(dtype="float64")
+    if not (np.isfinite(prices_arr) & (prices_arr > 0)).all():
         raise ValueError(f"{source_label}: OHLC prices must be finite and greater than zero.")
-    volume = rows["volume"]
-    if not ((volume >= 0) & (volume % 1 == 0) & (volume < 2**63)).all():
-        raise ValueError(f"{source_label}: volume must be a non-negative integer within BIGINT range.")
-    rows["volume"] = volume.astype("int64")
-    return rows
+
+    invalid_ohlc = (
+        (validated["high"] < validated["low"])
+        | (validated["high"] < validated["open"])
+        | (validated["high"] < validated["close"])
+        | (validated["low"] > validated["open"])
+        | (validated["low"] > validated["close"])
+    )
+    if invalid_ohlc.any():
+        bad_count = int(invalid_ohlc.sum())
+        raise ValueError(
+            f"{source_label}: {bad_count} row(s) violate OHLC bounds (low <= open/close <= high)."
+        )
+
+    volume = validated["volume"]
+    volume_arr = volume.to_numpy(dtype="float64")
+    if not (
+        np.isfinite(volume_arr)
+        & (volume_arr >= 0)
+        & (volume_arr % 1 == 0)
+        & (volume_arr < _MAX_BIGINT_FLOAT)
+    ).all():
+        raise ValueError(
+            f"{source_label}: volume must be a non-negative integer within BIGINT range."
+        )
+    validated["volume"] = volume.astype("int64")
+    return validated
+
+
+def extract_stock(symbol: str, start: str, end: str) -> pd.DataFrame:
+    """Extract daily OHLCV bars for a VN ticker via Vnstock 6 Open API."""
+    source = get_stock_source()
+    from vnstock import Market
+
+    logger.info("Extracting stock %s from %s (%s to %s)...", symbol, source, start, end)
+    bars = Market(source).equity(symbol).ohlcv(start=start, end=end, interval="1D")
+    output_cols = [*_STOCK_API_COLUMNS, "symbol", "ingested_at"]
+    if bars.empty:
+        logger.info("No new rows returned for %s from %s.", symbol, source)
+        return pd.DataFrame(columns=output_cols)
+
+    missing = set(_STOCK_API_COLUMNS) - set(bars.columns)
+    if missing:
+        raise ValueError(
+            f"vnstock:{source} ({symbol}): missing columns: {', '.join(sorted(missing))}"
+        )
+
+    df = bars.loc[:, _STOCK_API_COLUMNS].copy()
+    trading_time = pd.to_datetime(df["time"])
+    if trading_time.dt.tz is not None:
+        trading_time = trading_time.dt.tz_convert(VN_TIMEZONE)
+    df["time"] = trading_time.dt.date
+    df = df.drop_duplicates(subset=["time"], keep="last")
+    df["symbol"] = symbol
+    df = _validate_stock_frame(df, symbol, f"vnstock:{source} ({symbol})")
+    df["ingested_at"] = utc_now_naive()
+    df = df.loc[:, output_cols]
+
+    logger.info("Got %d rows for %s (%s to %s).", len(df), symbol, df["time"].min(), df["time"].max())
+    return df
 
 
 def extract_stock_csv(directory: Path, symbol: str) -> pd.DataFrame:
-    """Read a daily OHLCV export with prices in thousands of VND."""
+    """Read and validate a daily OHLCV CSV export (default prices in thousands of VND)."""
     path = directory / f"{symbol}.csv"
     if not path.is_file():
         raise FileNotFoundError(f"Stock CSV not found: {path}")
@@ -143,13 +182,19 @@ def extract_stock_csv(directory: Path, symbol: str) -> pd.DataFrame:
     rows = rows.loc[:, columns].copy()
     rows.columns = ["symbol", "time", "open", "high", "low", "close", "volume"]
     rows = _validate_stock_frame(rows, symbol, str(path))
-    print(f"  Read {len(rows)} historical stock rows from {path.name} ({rows['time'].min()} to {rows['time'].max()}).")
+    logger.info(
+        "Read %d historical stock rows from %s (%s to %s).",
+        len(rows),
+        path.name,
+        rows["time"].min(),
+        rows["time"].max(),
+    )
     return rows
 
 
-def extract_stock_easystock(symbol: str, start_date) -> pd.DataFrame:
+def extract_stock_easystock(symbol: str, start_date: date) -> pd.DataFrame:
     """Fetch daily OHLCV JSON from EasyStock public data without an API key."""
-    print(f"  Extracting stock: {symbol} from EasyStock JSON (>= {start_date.isoformat()})...")
+    logger.info("Extracting stock %s from EasyStock JSON (>= %s)...", symbol, start_date.isoformat())
     payload = fetch_json(
         f"EasyStock ({symbol})",
         f"{EASYSTOCK_DATA_URL}/{symbol}.json",
@@ -157,33 +202,56 @@ def extract_stock_easystock(symbol: str, start_date) -> pd.DataFrame:
     )
     if not payload:
         raise RuntimeError(f"EasyStock ({symbol}): response has no price observations.")
+
     rows = pd.DataFrame(payload)
     required = {"time", "open", "high", "low", "close"}
     missing = required - set(rows.columns)
     if missing:
         raise ValueError(f"EasyStock ({symbol}): missing fields: {', '.join(sorted(missing))}")
+
     if "volume" not in rows.columns:
         rows["volume"] = 0
     rows["volume"] = rows["volume"].fillna(0)
     rows = rows.loc[:, ["time", "open", "high", "low", "close", "volume"]].copy()
+
+    # Parse dates and filter to the requested window before strict price/OHLC validation
+    # so unrelated legacy anomalies prior to start_date do not block incremental runs.
+    rows["time"] = _parse_iso_dates(rows["time"])
+    if rows["time"].isna().any():
+        raise ValueError(f"EasyStock ({symbol}): found missing trading dates.")
+
+    rows = rows[rows["time"] >= start_date].copy()
+    if rows.empty:
+        logger.info("No EasyStock rows >= %s for %s.", start_date.isoformat(), symbol)
+        return pd.DataFrame(columns=_STOCK_OUTPUT_COLUMNS)
+
     rows["symbol"] = symbol
     rows = rows.loc[:, ["symbol", "time", "open", "high", "low", "close", "volume"]]
     rows = _validate_stock_frame(rows, symbol, f"EasyStock ({symbol})")
-    rows = rows[rows["time"] >= start_date].copy()
-    if rows.empty:
-        return rows
-    rows["ingested_at"] = datetime.now()
-    print(f"  Got {len(rows)} rows for {symbol} ({rows['time'].min()} to {rows['time'].max()})")
+    rows["ingested_at"] = utc_now_naive()
+    logger.info(
+        "Got %d rows for %s (%s to %s).",
+        len(rows),
+        symbol,
+        rows["time"].min(),
+        rows["time"].max(),
+    )
     return rows
 
 
-def run_stock_extract():
+def run_stock_extract() -> None:
+    """Extract and upsert stock prices according to the configured source priority."""
     stock_source = os.getenv("STOCK_SOURCE", "").strip().lower()
-    if stock_source == "easystock":
-        today = datetime.now(ZoneInfo("Asia/Ho_Chi_Minh")).date()
+    if stock_source:
+        if stock_source != "easystock":
+            raise ValueError(
+                f"Unsupported STOCK_SOURCE '{stock_source}'. "
+                "Set STOCK_SOURCE=easystock or leave it empty to use STOCK_CSV_DIR / VNSTOCK_SOURCE."
+            )
+        today = datetime.now(VN_TIMEZONE).date()
         for symbol in STOCK_SYMBOLS:
             last_date = get_last_extracted_date("stock_prices", symbol, "time")
-            start = last_date or today - timedelta(days=365)
+            start = last_date or today - timedelta(days=DEFAULT_STOCK_LOOKBACK_DAYS)
             batch = extract_stock_easystock(symbol, start)
             upsert_to_raw(batch, "stock_prices", conflict_cols=["symbol", "time"])
         return
@@ -197,29 +265,36 @@ def run_stock_extract():
         return
 
     get_stock_source()
-    today = datetime.now(ZoneInfo("Asia/Ho_Chi_Minh")).date()
+    today = datetime.now(VN_TIMEZONE).date()
     for symbol in STOCK_SYMBOLS:
         last_date = get_last_extracted_date("stock_prices", symbol, "time")
-        start = last_date or today - timedelta(days=365)
+        start = last_date or today - timedelta(days=DEFAULT_STOCK_LOOKBACK_DAYS)
         batch = extract_stock(symbol, start.isoformat(), today.isoformat())
         upsert_to_raw(batch, "stock_prices", conflict_cols=["symbol", "time"])
 
 
 def fetch_json(
-    source: str, url: str, *, params: dict | None = None, expected_type: type = dict
+    source: str,
+    url: str,
+    *,
+    params: dict | None = None,
+    expected_type: type = dict,
 ):
-    for attempt in range(1, 4):
+    """Fetch JSON over HTTP with retry/backoff on transient timeouts and 5xx errors."""
+    for attempt in range(1, HTTP_MAX_ATTEMPTS + 1):
         try:
-            response = requests.get(url, params=params, timeout=(5, 20))
+            response = requests.get(url, params=params, timeout=HTTP_TIMEOUT)
             response.raise_for_status()
         except requests.HTTPError as exc:
-            status = exc.response.status_code
-            if status not in RETRYABLE_HTTP_STATUS or attempt == 3:
+            status = exc.response.status_code if exc.response is not None else None
+            if status not in RETRYABLE_HTTP_STATUS or attempt == HTTP_MAX_ATTEMPTS:
                 raise RuntimeError(f"{source}: HTTP {status} on attempt {attempt}.") from exc
             problem = f"HTTP {status}"
         except (requests.Timeout, requests.ConnectionError) as exc:
-            if attempt == 3:
-                raise RuntimeError(f"{source}: {type(exc).__name__} after 3 attempts.") from exc
+            if attempt == HTTP_MAX_ATTEMPTS:
+                raise RuntimeError(
+                    f"{source}: {type(exc).__name__} after {HTTP_MAX_ATTEMPTS} attempts."
+                ) from exc
             problem = type(exc).__name__
         else:
             try:
@@ -230,75 +305,123 @@ def fetch_json(
                 raise RuntimeError(f"{source}: expected a JSON {expected_type.__name__}.")
             return payload
 
-        print(f"  {source}: {problem} on attempt {attempt}/3. Retrying...")
+        logger.warning(
+            "%s: %s on attempt %d/%d. Retrying in %ds...",
+            source,
+            problem,
+            attempt,
+            HTTP_MAX_ATTEMPTS,
+            attempt,
+        )
         sleep(attempt)
 
+    raise RuntimeError(f"{source}: exhausted retries unexpectedly.")
 
-# EXTRACT 2: COINGECKO - Giá crypto
-def extract_crypto(symbol: str, coin_id: str, days: int = 30) -> pd.DataFrame:
-    print(f"  Extracting crypto: {symbol} ({days} days)...")
+
+def extract_crypto(symbol: str, coin_id: str, days: int = DEFAULT_CRYPTO_DAYS) -> pd.DataFrame:
+    """Extract rolling N-day USD price observations for a crypto asset from CoinGecko."""
+    logger.info("Extracting crypto %s (%d days)...", symbol, days)
 
     data = fetch_json(
         f"CoinGecko ({symbol})",
-        f"https://api.coingecko.com/api/v3/coins/{coin_id}/market_chart",
-        params={"vs_currency": "usd", "days": str(days)}
+        f"{COINGECKO_BASE_URL}/coins/{coin_id}/market_chart",
+        params={"vs_currency": "usd", "days": str(days)},
     )
     prices = data.get("prices")
     if not isinstance(prices, list) or not prices:
         raise RuntimeError(f"CoinGecko ({symbol}): response has no price observations.")
-    df = pd.DataFrame(prices, columns=["timestamp_ms", "price_usd"])
-    df["symbol"] = symbol
-    df["ingested_at"] = datetime.now()
+    if any(not isinstance(item, (list, tuple)) or len(item) != 2 for item in prices):
+        raise RuntimeError(f"CoinGecko ({symbol}): expected [timestamp_ms, price_usd] pairs.")
 
-    print(f"   Got {len(df)} rows for {symbol}")
+    df = pd.DataFrame(prices, columns=["timestamp_ms", "price_usd"])
+    ts_numeric = pd.to_numeric(df["timestamp_ms"], errors="raise")
+    ts_arr = ts_numeric.to_numpy(dtype="float64")
+    if not (np.isfinite(ts_arr) & (ts_arr >= 0) & (ts_arr % 1 == 0) & (ts_arr < _MAX_BIGINT_FLOAT)).all():
+        raise ValueError(f"CoinGecko ({symbol}): timestamp_ms must be a valid non-negative integer.")
+    df["timestamp_ms"] = ts_numeric.astype("int64")
+
+    price_numeric = pd.to_numeric(df["price_usd"], errors="raise")
+    price_arr = price_numeric.to_numpy(dtype="float64")
+    if not (np.isfinite(price_arr) & (price_arr > 0)).all():
+        raise ValueError(f"CoinGecko ({symbol}): price_usd must be finite and greater than zero.")
+    df["price_usd"] = price_numeric
+
+    # Prevent PostgreSQL CardinalityViolation if API repeats a timestamp inside one batch.
+    df = df.drop_duplicates(subset=["timestamp_ms"], keep="last").reset_index(drop=True)
+    df["symbol"] = symbol
+    df["ingested_at"] = utc_now_naive()
+
+    logger.info("Got %d rows for %s.", len(df), symbol)
     return df
 
-# EXTRACT 3: EXCHANGE RATE - Tỉ giá
-def extract_exchange_rates(base: str = "USD", targets: list = ["VND", "EUR"]) -> pd.DataFrame:
-    print(f"  Extracting exchange rates: {base} -> {targets}...")
 
-    data = fetch_json("ExchangeRate-API", f"https://api.exchangerate-api.com/v4/latest/{base}")
+def extract_exchange_rates(
+    base: str = FX_BASE,
+    targets: Sequence[str] | None = None,
+) -> pd.DataFrame:
+    """Extract latest FX rates from ExchangeRate-API for the requested target currencies."""
+    target_list = list(FX_TARGETS) if targets is None else list(targets)
+    if not target_list:
+        raise ValueError("ExchangeRate-API: targets must contain at least one currency code.")
+
+    logger.info("Extracting exchange rates: %s -> %s...", base, target_list)
+    data = fetch_json("ExchangeRate-API", f"{EXCHANGERATE_BASE_URL}/{base}")
     rates = data.get("rates")
-    if not data.get("date") or not isinstance(rates, dict) or any(
-        rates.get(target) is None for target in targets
+    rate_date_raw = data.get("date")
+    if (
+        not rate_date_raw
+        or not isinstance(rates, dict)
+        or any(rates.get(target) is None for target in target_list)
     ):
         raise RuntimeError(f"ExchangeRate-API: missing date or requested {base} rates.")
 
+    rate_date = pd.to_datetime(rate_date_raw, format="%Y-%m-%d", errors="raise").date()
+    ingested_at = utc_now_naive()
     rows = []
-    for target in targets:
-        rows.append({
-            "base": base,
-            "target": target,
-            "rate": rates[target],
-            "date": data["date"],
-            "ingested_at": datetime.now()
-        })
+    for target in target_list:
+        rate_val = float(pd.to_numeric(rates[target], errors="raise"))
+        if not np.isfinite(rate_val) or rate_val <= 0:
+            raise ValueError(f"ExchangeRate-API: invalid rate for {base}/{target}: {rates[target]}")
+        rows.append(
+            {
+                "base": base.strip().upper(),
+                "target": target.strip().upper(),
+                "rate": rate_val,
+                "date": rate_date,
+                "ingested_at": ingested_at,
+            }
+        )
 
     df = pd.DataFrame(rows)
-    print(f"   Got {len(df)} exchange rates")
+    logger.info("Got %d exchange rates for %s.", len(df), rate_date.isoformat())
     return df
 
-# HÀM CHÍNH
-def run_extract():
-    print("=" * 50)
-    print("EXTRACT PHASE")
-    print("=" * 50)
+
+def run_crypto_extract(days: int = DEFAULT_CRYPTO_DAYS) -> None:
+    """Extract and upsert rolling crypto price series into raw.crypto_prices."""
+    for symbol, coin_id in CRYPTO_ASSETS:
+        df = extract_crypto(symbol, coin_id, days=days)
+        upsert_to_raw(df, "crypto_prices", conflict_cols=["symbol", "timestamp_ms"])
 
 
-    run_stock_extract()
- 
-    # Crypto: CoinGecko luôn trả nguyên cửa sổ N ngày gần nhất,
-    # upsert xử lý phần trùng lặp giúp mình.
-    df = extract_crypto("BTC", "bitcoin", days=30)
-    upsert_to_raw(df, "crypto_prices", conflict_cols=["symbol", "timestamp_ms"])
- 
-    df = extract_crypto("ETH", "ethereum", days=30)
-    upsert_to_raw(df, "crypto_prices", conflict_cols=["symbol", "timestamp_ms"])
- 
-    # Exchange rate: API luôn trả tỉ giá tại thời điểm gọi.
-    df = extract_exchange_rates("USD", ["VND", "EUR", "JPY"])
+def run_fx_extract() -> None:
+    """Extract and upsert latest exchange rate snapshot into raw.exchange_rates."""
+    df = extract_exchange_rates(FX_BASE, FX_TARGETS)
     upsert_to_raw(df, "exchange_rates", conflict_cols=["base", "target", "date"])
- 
-    print("\n Extract phase complete!")
+
+
+def run_extract() -> None:
+    """Run all extract sources sequentially."""
+    logger.info("=== EXTRACT PHASE ===")
+    run_stock_extract()
+    run_crypto_extract()
+    run_fx_extract()
+    logger.info("Extract phase complete.")
+
+
 if __name__ == "__main__":
-    run_extract()
+    setup_logging()
+    try:
+        run_extract()
+    finally:
+        dispose_engine()

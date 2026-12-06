@@ -1,125 +1,147 @@
-import os
+"""Load phase: build and upsert analytics.daily_market_summary from staging schema."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+import logging
+
 import pandas as pd
-from datetime import datetime
-from dotenv import load_dotenv
-from sqlalchemy import create_engine, text, Table, MetaData
-from sqlalchemy.dialects.postgresql import insert as pg_insert
-from urllib.parse import quote_plus
- 
 
-load_dotenv()
+from pipelines.config import get_stock_price_multiplier, setup_logging, utc_now_naive
+from pipelines.db import dispose_engine, get_engine, upsert_dataframe
 
-# Ket noi database
-def get_engine():
-    user = os.getenv('DB_USER')
-    password = quote_plus(os.getenv('DB_PASSWORD'))
-    host = os.getenv('DB_HOST')
-    port = os.getenv('DB_PORT')
-    dbname = os.getenv('DB_NAME')
-    url = f"postgresql+psycopg2://{user}:{password}@{host}:{port}/{dbname}"
-    return create_engine(url)
+logger = logging.getLogger(__name__)
 
-# BUILD ANALYTICS: DAILY MARKET SUMMARY
+_DEFAULT_CONFLICT_COLS: tuple[str, ...] = ("date", "asset_type", "symbol")
+_SUMMARY_COLS = [
+    "date",
+    "symbol",
+    "asset_type",
+    "close_price",
+    "close_price_vnd",
+    "volume",
+    "price_change_pct",
+    "created_at",
+]
+
+
 def build_daily_summary() -> pd.DataFrame:
-    print("  Building daily market summary...")
+    """Build daily market summary combining stocks and latest-UTC-sample crypto prices."""
+    logger.info("Building daily market summary...")
     engine = get_engine()
+    stock_multiplier = get_stock_price_multiplier()
 
-    # --- STOCK DATA ---
-    df_stock = pd.read_sql("""
-        SELECT
-            date,
-            symbol,
-            'stock'     AS asset_type,
-            close       AS close_price,
-            volume
-        FROM staging.stock_prices
-    """, con=engine)
-
-    df_stock["close_price_vnd"] = df_stock["close_price"] * 1000
-    df_stock["date"] = pd.to_datetime(df_stock["date"])  # ← thêm dòng này
-
-    # Lấy mẫu cuối cùng đã thu thập trong ngày UTC.
-    df_crypto = pd.read_sql("""
-        WITH daily_samples AS (
-            SELECT date, symbol, price_usd, price_vnd,
-                   ROW_NUMBER() OVER (
-                       PARTITION BY symbol, date ORDER BY hour DESC NULLS LAST
-                   ) AS sample_rank
-            FROM staging.crypto_prices
+    with engine.connect() as conn:
+        df_stock = pd.read_sql(
+            """
+            SELECT
+                date,
+                symbol,
+                'stock'     AS asset_type,
+                close       AS close_price,
+                volume
+            FROM staging.stock_prices
+            """,
+            con=conn,
         )
-        SELECT
-            date,
-            symbol,
-            'crypto'        AS asset_type,
-            price_usd       AS close_price,
-            price_vnd       AS close_price_vnd,
-            NULL            AS volume
-        FROM daily_samples
-        WHERE sample_rank = 1
-    """, con=engine)
-    df_crypto["date"] = pd.to_datetime(df_crypto["date"]) 
 
-    # --- GỘP LẠI ---
-    df = pd.concat([df_stock, df_crypto], ignore_index=True)
-    df["close_price"] = pd.to_numeric(df["close_price"])
-    df = df.sort_values(["symbol", "date"]).reset_index(drop=True)
+        # Pick the last collected hourly sample per UTC day.
+        df_crypto = pd.read_sql(
+            """
+            WITH daily_samples AS (
+                SELECT date, symbol, price_usd, price_vnd,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY symbol, date ORDER BY hour DESC NULLS LAST
+                       ) AS sample_rank
+                FROM staging.crypto_prices
+            )
+            SELECT
+                date,
+                symbol,
+                'crypto'        AS asset_type,
+                price_usd       AS close_price,
+                price_vnd       AS close_price_vnd,
+                NULL            AS volume
+            FROM daily_samples
+            WHERE sample_rank = 1
+            """,
+            con=conn,
+        )
 
-    # --- TÍNH % THAY ĐỔI GIÁ SO VỚI NGÀY TRƯỚC ---
+    frames: list[pd.DataFrame] = []
+    if not df_stock.empty:
+        df_stock["close_price"] = pd.to_numeric(df_stock["close_price"], errors="raise")
+        if stock_multiplier == 1000.0 and (df_stock["close_price"] >= 1000).any():
+            max_price = float(df_stock["close_price"].max())
+            logger.warning(
+                "Detected stock close_price >= 1000 (max=%.2f) while STOCK_PRICE_UNIT=thousand_vnd. "
+                "If your stock source already reports raw VND, set STOCK_PRICE_UNIT=vnd.",
+                max_price,
+            )
+        df_stock["close_price_vnd"] = df_stock["close_price"] * stock_multiplier
+        df_stock["date"] = pd.to_datetime(df_stock["date"])
+        frames.append(df_stock[["date", "symbol", "asset_type", "close_price", "close_price_vnd", "volume"]])
+
+    if not df_crypto.empty:
+        df_crypto["close_price"] = pd.to_numeric(df_crypto["close_price"], errors="raise")
+        df_crypto["close_price_vnd"] = pd.to_numeric(df_crypto["close_price_vnd"], errors="raise")
+        df_crypto["date"] = pd.to_datetime(df_crypto["date"])
+        frames.append(df_crypto[["date", "symbol", "asset_type", "close_price", "close_price_vnd", "volume"]])
+
+    if not frames:
+        logger.info("Daily summary: 0 rows.")
+        return pd.DataFrame(columns=_SUMMARY_COLS)
+
+    if len(frames) == 1:
+        df = frames[0].copy()
+    else:
+        df = pd.concat(frames, ignore_index=True)
+
+    df["close_price"] = pd.to_numeric(df["close_price"], errors="raise")
+    df["close_price_vnd"] = pd.to_numeric(df["close_price_vnd"], errors="raise")
+    df["volume"] = pd.to_numeric(df["volume"], errors="coerce").astype("Int64")
+    df = df.sort_values(["asset_type", "symbol", "date"]).reset_index(drop=True)
+
+    # Calculate daily % change per (asset_type, symbol) so stock/crypto tickers never mix.
     df["price_change_pct"] = (
-        df.groupby("symbol")["close_price"]
-        .pct_change(fill_method=None) * 100
+        df.groupby(["asset_type", "symbol"])["close_price"]
+        .pct_change(fill_method=None)
+        * 100
     ).round(2)
 
-    df["created_at"] = datetime.now()
-
-    print(f" Daily summary: {len(df)} rows")
+    df["created_at"] = utc_now_naive()
+    df = df.loc[:, _SUMMARY_COLS]
+    logger.info("Daily summary: %d rows.", len(df))
     return df
 
-# UPSERT VÀO ANALYTICS LAYER (thay cho TRUNCATE + append)
-def load_to_analytics(df: pd.DataFrame, conflict_cols=["date", "symbol"]):
-    if df.empty:
-        print("  Không có dòng nào để load vào analytics.daily_market_summary")
-        return
- 
-    engine = get_engine()
-    metadata = MetaData(schema="analytics")
-    tbl = Table("daily_market_summary", metadata, autoload_with=engine)
- 
-    records = df.astype(object).where(df.notna(), None).to_dict(orient="records")
- 
-    # created_at bị loại khỏi update_cols -> row cũ giữ nguyên created_at
-    # gốc, chỉ các cột số liệu (close_price, volume, price_change_pct...)
-    # được cập nhật giá trị mới.
-    update_cols = {
-        c.name: c
-        for c in tbl.columns
-        if c.name not in conflict_cols and c.name  not in ("id", "created_at")
-    }
- 
-    stmt = pg_insert(tbl).values(records)
-    stmt = stmt.on_conflict_do_update(
-        index_elements=conflict_cols,
-        set_={col: getattr(stmt.excluded, col) for col in update_cols},
+
+def load_to_analytics(
+    df: pd.DataFrame,
+    conflict_cols: Sequence[str] | None = None,
+) -> int:
+    """Upsert daily summary rows into analytics.daily_market_summary."""
+    cols = _DEFAULT_CONFLICT_COLS if conflict_cols is None else tuple(conflict_cols)
+    return upsert_dataframe(
+        get_engine(),
+        df,
+        "analytics",
+        "daily_market_summary",
+        cols,
+        preserve_cols=("id", "created_at"),
     )
- 
-    with engine.begin() as conn:
-        conn.execute(stmt)
- 
-    print(f"  Upserted {len(records)} rows vào analytics.daily_market_summary")
- 
- 
 
-# HÀM CHÍNH
-def run_load():
-    print("=" * 50)
-    print("LOAD PHASE")
-    print("=" * 50)
 
+def run_load() -> None:
+    """Build and load analytics.daily_market_summary."""
+    logger.info("=== LOAD PHASE ===")
     df = build_daily_summary()
     load_to_analytics(df)
-
-    print("\n Load phase complete!")
+    logger.info("Load phase complete.")
 
 
 if __name__ == "__main__":
-    run_load()
+    setup_logging()
+    try:
+        run_load()
+    finally:
+        dispose_engine()

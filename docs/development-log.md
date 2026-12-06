@@ -168,7 +168,20 @@ Sau này khi dùng Airflow, sẽ có migration pipeline riêng để quản lý 
 **Không làm:** Data không đủ lớn để cần distributed storage.
 
 ### Airflow
-**Chưa làm:** Sẽ thêm trong giai đoạn tiếp theo — schedule pipeline chạy mỗi ngày tự động.
+**Đã thêm DAG định nghĩa:** Tạo `dags/vn_market_pipeline_dag.py` với 3 task extract chạy song song (`extract_stocks`, `extract_crypto`, `extract_fx`) → `transform` → `load` → `validate` (tương thích Airflow 2.x và 3.x), chưa đóng gói Airflow server trong `docker-compose.yml` để giữ môi trường chạy nhẹ.
+
+---
+
+## Giai đoạn 6 — Hardening, CI & Quality Checks (12/2026)
+
+### Đã làm
+- Gom cấu hình dùng chung, hằng số và logging chuẩn vào `pipelines/config.py`; gom quản lý connection pool (cached engine + `dispose_engine()`) và batch UPSERT (`NaN/NaT/pd.NA → None`, chia chunk 1.000 dòng, không mutate DataFrame) vào `pipelines/db.py`.
+- Bổ sung nguồn `STOCK_SOURCE=easystock` (JSON công khai, nạp incremental, lọc `time >= start_date` trước khi validate chặt OHLC).
+- Sửa các rủi ro logic: thay `assert` bằng `ValueError`, deduplicate xác định theo `(ingested_at, id)` giữ bản ghi mới nhất, kiểm tra OHLC fail-fast ngay ở Extract/Transform, chống trùng `timestamp_ms` trong batch CoinGecko, loại bỏ mutable default arguments, bổ sung cấu hình `STOCK_PRICE_UNIT`.
+- Mở rộng `validate.py` từ 4 lên 6 check: thêm kiểm tra đủ symbol kỳ vọng, nhất quán hai chiều cho crypto/FX/analytics và kiểm tra độ mới dữ liệu (`check_freshness`, hỗ trợ `STRICT_FRESHNESS=true`).
+- Hardening SQL schema (`sql/create_table.sql` idempotent với `NOT NULL`, `CHECK`, indexes, khóa `(date, asset_type, symbol)`) kèm migration an toàn `sql/migrations/001_harden_constraints.sql`.
+- Bổ sung Airflow DAG song song, cô lập biến môi trường test trong `tests/conftest.py`, mở rộng unit tests, thêm integration tests cho PostgreSQL 15 và job CI (`ruff` + `postgres:15` service) trong `.github/workflows/ci.yml`.
+- Đồng bộ `docker-compose.yml` (dùng `${DB_USER}`, `${DB_NAME}`, chỉ mount `./data:/app/data:ro`), pin range phiên bản trong `requirements.txt`, chuyển `test_apis.py` sang `scripts/smoke_test_apis.py`, đổi tên file này sang `development-log.md`.
 
 ---
 
@@ -196,16 +209,17 @@ Sau này khi dùng Airflow, sẽ có migration pipeline riêng để quản lý 
 
 ### Những gì đã hoàn thành
 1. ✅ ETL Pipeline batch hoàn chỉnh với 3 layers (Raw → Staging → Analytics)
-2. ✅ Incremental loading để tối ưu thời gian
-3. ✅ UPSERT với ON CONFLICT để tránh duplicate
-4. ✅ Data validation với 4 automated checks
-5. ✅ Containerization với Docker
-6. ✅ Documentation đầy đủ (README, Journal)
+2. ✅ Incremental loading cho nguồn cổ phiếu (EasyStock JSON / Vnstock Open API) + hỗ trợ CSV lịch sử
+3. ✅ Batch UPSERT idempotent với `ON CONFLICT` và connection pool dùng chung
+4. ✅ Data validation với 6 automated checks (row count, null, domain/OHLC, expected symbols, cross-layer consistency, freshness)
+5. ✅ Containerization với Docker & SQL schema hardening + migration script
+6. ✅ Airflow DAG song song + Unit/Regression tests + PostgreSQL 15 CI integration tests
+7. ✅ Documentation đồng bộ (`README.MD`, `data-model.md`, `data-flow.md`, `development-log.md`)
 
-### Những gì sẽ làm tiếp
-- ⬜ Airflow để schedule pipeline chạy tự động
-- ⬜ Dashboard (Power BI / Streamlit) để visualize dữ liệu
-- ⬜ Unit tests cho các hàm ETL
+### Những gì có thể làm tiếp
+- ⬜ Đóng gói Airflow runtime (tùy chọn profile Compose) nếu cần demo scheduler trực tiếp
+- ⬜ Bảng audit log lịch sử chạy (`pipeline_runs`) và nguồn tỷ giá lịch sử (historical FX)
+- ⬜ Dashboard (Power BI / Streamlit / Metabase) để visualize dữ liệu
 - ⬜ Project streaming với Kafka (bài toán thứ 2)
 
 ---
